@@ -1,0 +1,331 @@
+---
+title: "Gene expression and 24-hour SOFA in suspected sepsis"
+author: "Jahdae Burey-Moore and Nafis Mohammad"
+subtitle: "BINF 5003 | GSE185263"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+## 1. Research question and setup
+
+Which genes differ in whole blood at emergency room (ER) presentation between patients with high and low 24-hour Sequential Organ Failure Assessment (SOFA) scores? We expected differences to remain after accounting for collection site, sex and age.
+
+```{r setup, message=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(DESeq2)
+library(EnhancedVolcano)
+library(tidyverse)
+library(ggplot2)
+```
+
+## 2. Read and explore the data
+
+We used the GSE185263 clinical records and gene counts from Baghela and Hancock (2022). Keep both CSV files beside this R Markdown file. The first column of each file contains row identifiers. R reads the text NA as missing when importing the files.
+
+```{r load}
+meta <- read.csv("GSE185263_clinical_metadata.csv", row.names = 1)
+gene_counts <- read.csv("GSE185263_gene_counts.csv", row.names = 1)
+dim(meta)
+dim(gene_counts)
+head(meta$title)
+head(colnames(gene_counts))
+```
+
+The clinical file has 392 samples and 53 fields. The count file has 58,389 gene rows and 392 sample columns. We use the sample title to connect the two files.
+
+\newpage
+
+## 3. Check the clinical variables
+
+We gave the columns shorter names and checked the classes and labels. The collection setting identifies ER patients. The location identifies their recruitment site.
+
+```{r clinical}
+patients <- data.frame(
+  id = meta$title, setting = meta$collection.site.ch1,
+  site = meta$collection.location.ch1, age = meta$age.ch1,
+  sex = meta$Sex.ch1, sofa = meta$sofa.24h.post.admisssion.ch1
+)
+str(patients)
+patients %>% group_by(setting) %>%
+  summarize(samples = n(), scores = sum(sofa >= 0, na.rm = TRUE))
+er <- patients %>% filter(setting == "Emergency Room")
+summary(er$sofa)
+```
+
+All 266 ER patients had a recorded score. The 47 unavailable scores belonged to 44 controls and three intensive care patients.
+
+```{r scores, fig.height=2.7, fig.cap="Distribution of 24-hour scores before excluding intermediate scores."}
+ggplot(er, aes(x = sofa)) +
+  geom_histogram(binwidth = 1, center = 0, fill = "steelblue",
+                 color = "white") +
+  scale_x_continuous(breaks = seq(0, 10, by = 1)) +
+  labs(title = "Most ER patients scored below five",
+       x = "24-hour SOFA score (points)", y = "Patients") +
+  theme_classic()
+```
+
+The distribution is skewed toward lower scores. The smaller high group limits the precision of the comparison.
+
+## 4. Select the two groups and match samples
+
+We used the original study's extreme groups. This matches the published contrast and separates the two ends of the severity scale. We bring scores 2 through 4 back into the continuous analysis in Section 11. We kept only variables needed for the analysis.
+
+```{r groups}
+er_groups <- er %>%
+  filter(sofa < 2 | sofa >= 5) %>%
+  mutate(group = ifelse(sofa >= 5, "High", "Low")) %>%
+  select(id, site, age, sex, group)
+nrow(er) - nrow(er_groups)
+nrow(er_groups)
+summary(er_groups$age)
+unique(er_groups$sex)
+unique(er_groups$site)
+```
+
+Excluding 109 patients left 157 patients with recorded ages, sex and site.
+
+\newpage
+
+**Table 1. Number of ER patients in each SOFA group by site.**
+
+```{r sites}
+er_groups %>% group_by(site) %>%
+  summarize(Low = sum(group == "Low"), High = sum(group == "High"))
+```
+
+Australia contributed 17 high scores. Vancouver contributed just one.
+
+**Table 2. Age in years and sex counts by SOFA group.**
+
+```{r ages}
+er_groups %>% group_by(group) %>%
+  summarize(Patients = n(), Median_age = median(age),
+            Female = sum(sex == "F"), Male = sum(sex == "M"))
+```
+
+The comparison includes 32 high and 125 low scores. We kept age in years in the model.
+
+```{r match}
+rownames(er_groups) <- er_groups$id
+er_counts <- gene_counts[, er_groups$id]
+sum(colnames(er_counts) == rownames(er_groups))
+```
+
+All 157 column names match the clinical records in the same order.
+
+## 5. Compare age distributions
+
+We used the same age scale for each site to see how much the groups overlap. Each point represents one patient. The box shows the middle half of the ages and the line marks the median.
+
+```{r ageplot, fig.height=4.1, fig.cap="Age by SOFA group at each ER site. Individual points show the uneven sample sizes."}
+ggplot(er_groups, aes(x = group, y = age)) +
+  geom_boxplot(outlier.shape = NA, fill = "lightblue") +
+  geom_jitter(width = 0.12, height = 0, alpha = 0.5) +
+  facet_wrap(~ site) +
+  labs(title = "Age distributions by site and severity",
+       x = "24-hour SOFA group", y = "Age (years)") +
+  theme_classic()
+```
+
+The single high-SOFA patient in Vancouver provides no information about the spread of ages in that group. We used one adjusted comparison across sites.
+
+## 6. Filter low counts
+
+Using the smaller group's size as the minimum, we kept genes with at least ten reads in at least 32 samples across both groups. We applied this rule before testing to reduce the number of genes with sparse counts.
+
+```{r prefilter}
+keep <- rowSums(er_counts >= 10) >= 32
+filtered_counts <- er_counts[keep, ]
+dim(filtered_counts)
+```
+
+The filter retained 14,257 genes for the same 157 patients.
+
+\newpage
+
+## 7. Test high versus low expression
+
+We used DESeq2 (Love et al., 2014) to model raw counts. The model accounts for site, sex and age when comparing the groups. DESeq2 handles library size differences and converts the character predictors to categories. The contrast puts high SOFA first, so positive log2 fold changes mean higher expression in that group.
+
+```{r model}
+# Use the same model for the full cohort and each site check.
+compare_groups <- function(samples, formula) {
+  # Keep low first when DESeq2 orders the group labels alphabetically.
+  samples$group <- ifelse(samples$group == "Low", "A_Low", "B_High")
+  sample_counts <- filtered_counts[, samples$id]
+  model <- DESeqDataSetFromMatrix(
+    countData = sample_counts,
+    colData = samples,
+    design = formula
+  )
+  fit <- DESeq(model)
+  results(fit, contrast = c("group", "B_High", "A_Low"), alpha = 0.05)
+}
+full_model <- ~ site + sex + age + group
+res <- compare_groups(er_groups, full_model)
+summary(res)
+```
+
+DESeq2 left three outliers and 1,106 low-count genes without adjusted p-values. We used the Benjamini-Hochberg procedure to control the false discovery rate at 5%. We did not require a minimum fold change.
+
+```{r totals}
+# Sort by adjusted p-value and leave out unavailable values.
+sorted <- res[order(res$padj, na.last = NA), ]
+nrow(sorted)
+higher <- sum(sorted$padj < 0.05 & sorted$log2FoldChange > 0)
+lower <- sum(sorted$padj < 0.05 & sorted$log2FoldChange < 0)
+data.frame(Higher = higher, Lower = lower, Total = higher + lower)
+```
+
+Of 13,148 genes with adjusted p-values, 157 showed higher expression and 106 showed lower expression in the high group.
+
+\newpage
+
+## 8. Examine the size and direction of differences
+
+We used adjusted p-values on the volcano plot to match the significance rule. The horizontal axis measures the log2 fold change. Points farther above the cutoff have smaller adjusted p-values.
+
+```{r volcano, fig.height=4.3, fig.cap="Gene expression in high versus low SOFA. The horizontal line marks an adjusted p-value of 0.05."}
+labels <- rownames(sorted)
+labels[labels == "ENSG00000050730"] <- "TNIP3"
+labels[labels == "ENSG00000072274"] <- "TFRC"
+labels[labels == "ENSG00000244041"] <- "LINC01011"
+EnhancedVolcano(
+  sorted, lab = labels,
+  x = "log2FoldChange", y = "padj",
+  pCutoff = 0.05, FCcutoff = 0,
+  selectLab = c("ENSG00000233614", "TNIP3", "TFRC", "LINC01011"),
+  drawConnectors = TRUE, widthConnectors = 0.4,
+  title = "High versus low SOFA in ER patients",
+  subtitle = "Adjusted for site, sex and age",
+  xlab = "Log2 fold change (high vs low)",
+  ylab = "-log10 adjusted p-value",
+  legendPosition = "none", pointSize = 1.5, labSize = 3,
+  caption = "Red points meet the adjusted p-value cutoff"
+)
+```
+
+The lowest adjusted p-value belongs to ENSG00000233614. We retained its identifier because the annotation supplied no unique symbol. Table 3 illustrates both directions of change.
+
+\newpage
+
+## 9. Compare selected genes and check site influence
+
+**Table 3. Estimated high-to-low expression ratios and adjusted p-values.**
+
+The Ensembl identifiers correspond to TNIP3, TFRC and LINC01011 in the project's annotated results. Raising two to the log2 fold change gives the expression ratio.
+
+```{r examples}
+genes <- c("ENSG00000050730", "ENSG00000072274", "ENSG00000244041")
+data.frame(Gene = c("TNIP3", "TFRC", "LINC01011"),
+           Ratio = round(2^res[genes, ]$log2FoldChange, 2),
+           Adjusted_p = res[genes, ]$padj)
+```
+
+TNIP3 and TFRC expression was 4.04 and 2.30 times as high, respectively. LINC01011 expression was about 41% lower.
+
+TNIP3 helps restrain inflammatory NF-kappa B signalling [6]. TFRC encodes a receptor for iron uptake [7]. Higher transcript levels may reflect inflammatory feedback or differences in the blood cells sampled. We did not measure pathway activity or iron uptake.
+
+### Does collection site change the findings?
+
+**Table 4. Significant genes with and without adjustment for site.**
+
+We kept the same patients, count filter, sex and age in both models. We matched results by gene identifier. Each model applies its own independent filtering and 5% false discovery threshold.
+
+```{r comparison}
+no_site <- compare_groups(er_groups, ~ sex + age + group)
+primary <- res$padj < 0.05
+# Count primary hits that also pass in another model.
+shared <- function(other) {
+  sum(primary & other[rownames(res), ]$padj < 0.05, na.rm = TRUE)
+}
+both <- shared(no_site)
+total <- sum(no_site$padj < 0.05, na.rm = TRUE)
+data.frame(With_site = higher + lower, Without_site = total,
+           Both = both, Only_with = higher + lower - both,
+           Only_without = total - both)
+```
+
+The two models shared `r both` discoveries. Omitting site yielded `r total` significant genes. A change in membership can reflect a shift in the estimate, its uncertainty or the multiple-testing threshold.
+
+\newpage
+
+## 10. Leave one site out
+
+**Table 5. Retention of the original 263 findings after each site omission.**
+
+We kept the original gene filter and re-estimated the model for each subset. Retained counts refer to genes that still passed the adjusted p-value cutoff. The last two columns give high-to-low ratios, regardless of significance.
+
+```{r sitesensitivity}
+site_check <- function(site_name) {
+  remaining <- er_groups[er_groups$site != site_name, ]
+  result <- compare_groups(remaining, full_model)
+  data.frame(Omitted = site_name, N = nrow(remaining),
+    High = sum(remaining$group == "High"),
+    Retained = shared(result),
+    TNIP3 = round(2^result[genes[1], ]$log2FoldChange, 2),
+    TFRC = round(2^result[genes[2], ]$log2FoldChange, 2))
+}
+aus <- site_check("australia")
+col <- site_check("colombia")
+net <- site_check("netherlands")
+van <- site_check("vancouver")
+aus
+col
+net
+van
+```
+
+Omitting Australia left only 15 high scores and retained `r aus$Retained` of the 263 genes. TNIP3 and TFRC ratios remained above one in all four comparisons. Reduced sample size can increase uncertainty even when the direction stays the same. These analyses reuse patients, so they cannot establish performance in a new cohort.
+
+\newpage
+
+## 11. Include intermediate scores
+
+**Table 6. Adjusted expression ratios per one-point increase in SOFA.**
+
+All 266 ER patients had complete age, sex, site and SOFA information. We retained the original 14,257 genes for comparability. A numeric SOFA term assumes the same change on the log scale for each one-point increase. This model changes both the sample and the question.
+
+```{r continuous}
+rownames(er) <- er$id
+all_counts <- gene_counts[keep, er$id]
+dim(all_counts)
+sum(colnames(all_counts) == rownames(er))
+score_model <- DESeqDataSetFromMatrix(
+  countData = all_counts, colData = er,
+  design = ~ site + sex + age + sofa
+)
+score_fit <- DESeq(score_model)
+score <- results(score_fit, name = "sofa", alpha = 0.05)
+score_hits <- sum(score$padj < 0.05, na.rm = TRUE)
+data.frame(Significant = score_hits, Shared = shared(score))
+data.frame(Gene = c("TNIP3", "TFRC", "LINC01011"),
+           Per_point = round(2^score[genes, ]$log2FoldChange, 3),
+           Adjusted_p = score[genes, ]$padj)
+```
+
+The score model identified `r score_hits` genes, including `r shared(score)` from the extreme-group comparison. A ratio of 1.10 would mean 10% higher expected expression per point, conditional on the other predictors. The overlap describes two analyses of related samples.
+
+## 12. Conclusion and sources
+
+The primary comparison supports our hypothesis. Patients can overlap in overall expression while individual genes differ on average. An independent ER cohort would be needed to evaluate prediction.
+
+[1] Baghela A et al. (2022). EBioMedicine 75, 103776. doi:10.1016/j.ebiom.2021.103776.
+
+[2] Baghela A and Hancock REW (2022). GEO GSE185263.
+
+[3] Love MI et al. (2014). Genome Biology 15, 550. doi:10.1186/s13059-014-0550-8.
+
+[4] Benjamini Y and Hochberg Y (1995). J R Stat Soc B 57, 289-300.
+
+[5] Scicluna BP et al. (2017). Lancet Respir Med 5, 816-826.
+
+[6] NCBI Gene. TNIP3, TNFAIP3 interacting protein 3, human.
+
+[7] NCBI Gene. TFRC, transferrin receptor, human.
+
+```{r session}
+sessionInfo()
+```
+
